@@ -1,6 +1,6 @@
 import { escapeHtml, parseTags, renderNoteItem, renderTagPill } from "../shared/render.ts";
 import { sanitizeHtml } from "../shared/html.ts";
-import type { Attachment, Filter, Note, NoteInput, Sort, Stats, TagCount } from "../shared/types.ts";
+import type { Attachment, Filter, Note, NoteInput, NoteVersion, Sort, Stats, TagCount, Task } from "../shared/types.ts";
 
 type Boot = {
   notes: Note[];
@@ -33,6 +33,8 @@ const dom = {
   noteList: el<HTMLUListElement>("note-list"),
   empty: el<HTMLDivElement>("empty"),
   tagList: el<HTMLDivElement>("tag-list"),
+  smartList: el<HTMLDivElement>("smart-list"),
+  saveSearch: el<HTMLButtonElement>("save-search"),
   sideStats: el<HTMLDivElement>("side-stats"),
   sbFilter: el<HTMLSpanElement>("sb-filter"),
   sbCount: el<HTMLSpanElement>("sb-count"),
@@ -47,14 +49,35 @@ const dom = {
   edDone: el<HTMLButtonElement>("ed-done"),
   edDue: el<HTMLInputElement>("ed-due"),
   edDueClear: el<HTMLButtonElement>("ed-due-clear"),
+  edVault: el<HTMLButtonElement>("ed-vault"),
+  edVaultHint: el<HTMLSpanElement>("ed-vault-hint"),
   edAttachments: el<HTMLDivElement>("ed-attachments"),
+  edLinks: el<HTMLDivElement>("ed-links"),
   edAttach: el<HTMLButtonElement>("ed-attach"),
   edFile: el<HTMLInputElement>("ed-file"),
   edStatus: el<HTMLSpanElement>("ed-status"),
   edNotify: el<HTMLButtonElement>("ed-notify"),
   edSave: el<HTMLButtonElement>("ed-save"),
   edDelete: el<HTMLButtonElement>("ed-delete"),
+  edHistory: el<HTMLButtonElement>("ed-history"),
+  historyBox: el<HTMLElement>("history"),
+  reviewBox: el<HTMLElement>("review"),
+  reviewList: el<HTMLDivElement>("review-list"),
+  boardBox: el<HTMLElement>("board"),
+  boardOpen: el<HTMLDivElement>("board-open"),
+  boardDone: el<HTMLDivElement>("board-done"),
+  boardOpenCount: el<HTMLSpanElement>("board-open-count"),
+  boardDoneCount: el<HTMLSpanElement>("board-done-count"),
+  hstList: el<HTMLDivElement>("hst-list"),
+  hstTitle: el<HTMLDivElement>("hst-title"),
+  hstDiff: el<HTMLDivElement>("hst-diff"),
+  hstStatus: el<HTMLSpanElement>("hst-status"),
+  hstRestore: el<HTMLButtonElement>("hst-restore"),
   confirmBox: el<HTMLElement>("confirm"),
+  palette: el<HTMLElement>("palette"),
+  palInput: el<HTMLInputElement>("pal-input"),
+  palResults: el<HTMLUListElement>("pal-results"),
+  palHint: el<HTMLParagraphElement>("pal-hint"),
   cfText: el<HTMLParagraphElement>("cf-text"),
   cfOk: el<HTMLButtonElement>("cf-ok"),
   cfCancel: el<HTMLButtonElement>("cf-cancel"),
@@ -79,9 +102,74 @@ const store: Store = {
 };
 
 const JSON_HEADERS = { "content-type": "application/json" };
+const OUTBOX_KEY = "retro-notes-outbox";
+let vaultEnabled = false;
+
+type QueuedRequest = { path: string; method: string; headers: Record<string, string>; body: string };
+
+function loadOutbox(): QueuedRequest[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(OUTBOX_KEY) ?? "[]");
+    return Array.isArray(parsed) ? (parsed as QueuedRequest[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveOutbox(items: QueuedRequest[]): void {
+  try {
+    localStorage.setItem(OUTBOX_KEY, JSON.stringify(items.slice(-100)));
+  } catch {
+    // Bỏ qua khi trình duyệt chặn lưu trữ.
+  }
+}
+
+function queueRequest(path: string, init: RequestInit): void {
+  if (typeof init.body !== "string" || !init.method || init.method === "GET") return;
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (init.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {
+    for (const [key, value] of Object.entries(init.headers)) headers[key] = String(value);
+  }
+  const item: QueuedRequest = { path, method: init.method, headers, body: init.body };
+  saveOutbox([...loadOutbox().filter((queued) => queued.path !== path), item]);
+}
+
+async function flushOutbox(): Promise<void> {
+  if (!navigator.onLine) return;
+  const items = loadOutbox();
+  if (items.length === 0) return;
+  const remaining: QueuedRequest[] = [];
+  let sent = 0;
+  for (const item of items) {
+    try {
+      const response = await fetch(item.path, { method: item.method, headers: item.headers, body: item.body });
+      if (!response.ok && response.status >= 500) remaining.push(item);
+      else sent += 1;
+    } catch {
+      remaining.push(item);
+    }
+  }
+  saveOutbox(remaining);
+  if (sent > 0) {
+    toast(`Đã gửi ${sent} thay đổi khi có mạng`);
+    await refresh().catch(() => undefined);
+  }
+}
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init);
+  let response: Response;
+  try {
+    response = await fetch(path, init);
+  } catch (error) {
+    if (init) queueRequest(path, init);
+    throw new Error(
+      init && init.method && init.method !== "GET"
+        ? "Ngoại tuyến: thay đổi đã xếp hàng và sẽ tự gửi khi có mạng"
+        : error instanceof Error
+          ? error.message
+          : "Không kết nối được máy chủ",
+    );
+  }
   const payload = (await response.json().catch(() => ({}))) as { error?: string };
   if (!response.ok) throw new Error(payload.error ?? `Yêu cầu thất bại (${response.status})`);
   return payload as T;
@@ -97,6 +185,99 @@ function filterLabel(filter: Filter): string {
   if (filter === "archived") return "LƯU TRỮ";
   if (filter === "trash") return "THÙNG RÁC";
   return "TẤT CẢ";
+}
+
+type SmartSearch = {
+  id: string;
+  name: string;
+  q: string;
+  filter: Filter;
+  tag: string | null;
+  sort: Sort;
+};
+
+const SMART_KEY = "retro-notes-smart";
+
+const DEFAULT_SMART: SmartSearch[] = [
+  { id: "week", name: "Việc tuần này", q: "is:active due:week", filter: "all", tag: null, sort: "updated" },
+  { id: "pinned", name: "Ghim", q: "is:pinned", filter: "all", tag: null, sort: "pinned" },
+  { id: "overdue", name: "Quá hạn", q: "due:overdue", filter: "all", tag: null, sort: "updated" },
+];
+
+function loadSmart(): SmartSearch[] {
+  try {
+    const raw = localStorage.getItem(SMART_KEY);
+    if (!raw) return DEFAULT_SMART;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return DEFAULT_SMART;
+    return parsed.filter(
+      (item): item is SmartSearch =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as SmartSearch).id === "string" &&
+        typeof (item as SmartSearch).name === "string" &&
+        typeof (item as SmartSearch).q === "string",
+    );
+  } catch {
+    return DEFAULT_SMART;
+  }
+}
+
+function saveSmart(items: SmartSearch[]): void {
+  try {
+    localStorage.setItem(SMART_KEY, JSON.stringify(items.slice(0, 20)));
+  } catch {
+    // Bỏ qua khi trình duyệt chặn lưu trữ.
+  }
+}
+
+function renderSmart(): void {
+  const items = loadSmart();
+  dom.smartList.innerHTML = items
+    .map((item) => {
+      const active =
+        store.q === item.q && store.filter === item.filter && store.tag === item.tag && store.sort === item.sort;
+      return `<div class="smart-row">
+        <button type="button" class="smart-item${active ? " is-active" : ""}" data-smart-id="${escapeHtml(item.id)}" title="${escapeHtml(item.q || filterLabel(item.filter))}">
+          <span class="smart-name">${escapeHtml(item.name)}</span>
+          <span class="smart-query">${escapeHtml(item.q || filterLabel(item.filter))}</span>
+        </button>
+        <button type="button" class="smart-del" data-smart-del="${escapeHtml(item.id)}" aria-label="Xóa thư mục ${escapeHtml(item.name)}">&#10005;</button>
+      </div>`;
+    })
+    .join("");
+}
+
+function applySmart(item: SmartSearch): void {
+  store.q = item.q;
+  store.filter = item.filter;
+  store.tag = item.tag;
+  store.sort = item.sort;
+  dom.search.value = item.q;
+  dom.sort.value = item.sort;
+  void refresh();
+}
+
+function saveCurrentSearch(): void {
+  if (!store.q && store.filter === "all" && !store.tag) {
+    toast("Hãy nhập từ khóa hoặc chọn bộ lọc trước khi lưu", "error");
+    return;
+  }
+  const suggested = store.q || (store.tag ? `#${store.tag}` : filterLabel(store.filter));
+  const name = window.prompt("Tên thư mục thông minh:", suggested);
+  if (!name?.trim()) return;
+  const items = loadSmart();
+  items.unshift({
+    id: `${Date.now()}`,
+    name: name.trim().slice(0, 40),
+    q: store.q,
+    filter: store.filter,
+    tag: store.tag,
+    sort: store.sort,
+  });
+  saveSmart(items);
+  renderSmart();
+  toast("Đã lưu thư mục thông minh");
 }
 
 function tickClock(): void {
@@ -117,6 +298,7 @@ function render(): void {
   dom.sbFilter.textContent = store.tag ? `#${store.tag}` : filterLabel(store.filter);
   dom.sbCount.textContent = `${store.notes.length} HIỂN THỊ / ${store.stats.total} TỔNG`;
   dom.sort.value = store.sort;
+  renderSmart();
 
   for (const tab of dom.win.querySelectorAll<HTMLButtonElement>(".tab")) {
     const active = tab.dataset.filter === store.filter;
@@ -205,6 +387,10 @@ function hideModals(): void {
   dom.overlay.hidden = true;
   dom.editor.hidden = true;
   dom.confirmBox.hidden = true;
+  dom.palette.hidden = true;
+  dom.historyBox.hidden = true;
+  dom.reviewBox.hidden = true;
+  dom.boardBox.hidden = true;
   document.body.classList.remove("modal-open");
 }
 
@@ -212,6 +398,15 @@ function setDoneDraft(value: boolean): void {
   store.doneDraft = value;
   dom.edDone.classList.toggle("on", value);
   dom.edDone.setAttribute("aria-pressed", String(value));
+}
+
+function setVaultDraft(value: boolean): void {
+  dom.edVault.classList.toggle("on", value);
+  dom.edVault.setAttribute("aria-pressed", String(value));
+  dom.edVault.disabled = !vaultEnabled;
+  dom.edVaultHint.textContent = vaultEnabled
+    ? "Mã hoá tiêu đề và nội dung; ghi chú khoá không tìm bằng FTS."
+    : "Chưa đặt SOTAY_VAULT_KEY nên khoá đang tắt.";
 }
 
 function setStatus(text: string, kind: "idle" | "error" = "idle"): void {
@@ -254,8 +449,13 @@ function isAudio(file: Attachment): boolean {
 
 function attachmentActions(file: Attachment): string {
   const name = escapeHtml(file.name);
-  return `<a class="attachment-download" href="/api/attachments/${file.id}?download=1">TẢI</a>
-    <button class="icon-btn danger" type="button" data-attachment-delete="${file.id}" aria-label="Xoá tệp ${name}" title="Xoá tệp">&#10005;</button>`;
+  const media = isImage(file)
+    ? `<button class="icon-btn" type="button" data-media-kind="ocr" data-media-id="${file.id}" title="OCR ảnh offline">OCR</button>`
+    : isAudio(file)
+      ? `<button class="icon-btn" type="button" data-media-kind="transcribe" data-media-id="${file.id}" title="Chép lời offline">NGHE</button>`
+      : "";
+  return `${media}<a class="attachment-download" href="/api/attachments/${file.id}?download=1">TẢI</a>
+    <button class="icon-btn danger" type="button" data-attachment-delete="${file.id}" aria-label="Xóa tệp ${name}" title="Xóa tệp">&#10005;</button>`;
 }
 
 function attachmentInfo(file: Attachment): string {
@@ -387,6 +587,164 @@ function offerDraft(note: Note | null): void {
   toast("Có bản nháp chưa lưu cho ghi chú này", "info", { label: "KHÔI PHỤC", run: () => applyDraft(saved) }, 10_000);
 }
 
+function renderLinks(data: { backlinks: { id: number; title: string }[]; outgoing: { title: string; id: number | null }[] }): void {
+  const outgoing = data.outgoing.length
+    ? data.outgoing
+        .map((link) =>
+          link.id
+            ? `<button type="button" class="link-chip" data-link-id="${link.id}">[[${escapeHtml(link.title)}]]</button>`
+            : `<span class="link-chip is-missing">[[${escapeHtml(link.title)}]]</span>`,
+        )
+        .join("")
+    : "";
+  const backlinks = data.backlinks.length
+    ? data.backlinks
+        .map(
+          (link) =>
+            `<button type="button" class="link-chip is-backlink" data-link-id="${link.id}">← ${escapeHtml(link.title || "Chưa đặt tên")}</button>`,
+        )
+        .join("")
+    : "";
+
+  dom.edLinks.innerHTML =
+    outgoing || backlinks
+      ? `${outgoing}${backlinks}`
+      : `<p class="links-empty">Dùng [[Tên ghi chú]] để tạo liên kết. Ghi chú được nhắc tới sẽ hiện ở đây.</p>`;
+}
+
+async function loadLinks(note: Note | null): Promise<void> {
+  if (!note) {
+    renderLinks({ backlinks: [], outgoing: [] });
+    return;
+  }
+  try {
+    const data = await api<{ backlinks: { id: number; title: string }[]; outgoing: { title: string; id: number | null }[] }>(
+      `/api/notes/${note.id}/links`,
+    );
+    if (store.editing?.id === note.id) renderLinks(data);
+  } catch {
+    if (store.editing?.id === note.id) renderLinks({ backlinks: [], outgoing: [] });
+  }
+}
+
+async function openLinkedNote(id: number): Promise<void> {
+  try {
+    await flush();
+    const data = await api<{ note: Note }>(`/api/notes/${id}`);
+    openEditor(data.note);
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "Không mở được liên kết", "error");
+  }
+}
+
+async function openDaily(): Promise<void> {
+  try {
+    const data = await api<{ note: Note }>("/api/daily", { method: "POST" });
+    await refresh();
+    openEditor(data.note);
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "Không mở được nhật ký", "error");
+  }
+}
+
+function closeReview(): void {
+  dom.reviewBox.hidden = true;
+  dom.overlay.hidden = true;
+  document.body.classList.remove("modal-open");
+}
+
+async function openReview(): Promise<void> {
+  dom.reviewList.innerHTML = `<p class="history-empty">Đang tải...</p>`;
+  showModal(dom.reviewBox);
+  try {
+    const data = await api<{ notes: Note[] }>("/api/review");
+    dom.reviewList.innerHTML = data.notes.length
+      ? data.notes
+          .map(
+            (note) =>
+              `<button type="button" class="review-item" data-review-id="${note.id}">
+                <span class="review-title">${escapeHtml(note.title.trim() || "Chưa đặt tên")}</span>
+                <span class="review-meta">${new Date(note.updatedAt).toLocaleDateString("vi-VN")} · ${escapeHtml((note.bodyText || "").slice(0, 80))}</span>
+              </button>`,
+          )
+          .join("")
+      : `<p class="history-empty">Không có ghi chú nào cần ôn. Quá tốt.</p>`;
+  } catch (error) {
+    dom.reviewList.innerHTML = `<p class="history-empty">${escapeHtml(error instanceof Error ? error.message : "Không tải được")}</p>`;
+  }
+}
+
+async function reviewNote(id: number): Promise<void> {
+  try {
+    const data = await api<{ note: Note }>(`/api/notes/${id}/review`, { method: "POST" });
+    closeReview();
+    await refresh();
+    openEditor(data.note);
+    toast("Đã ôn tập");
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "Không mở được ghi chú", "error");
+  }
+}
+
+let boardTasks: Task[] = [];
+
+function closeBoard(): void {
+  dom.boardBox.hidden = true;
+  dom.overlay.hidden = true;
+  document.body.classList.remove("modal-open");
+}
+
+function boardCard(task: Task): string {
+  return `<article class="board-card" draggable="true" data-board-note="${task.noteId}" data-board-index="${task.index}" data-board-done="${task.done}">
+    <span class="board-task">${escapeHtml(task.text || "Việc chưa đặt tên")}</span>
+    <span class="board-note">${escapeHtml(task.noteTitle || "Chưa đặt tên")}</span>
+  </article>`;
+}
+
+function renderBoard(): void {
+  const open = boardTasks.filter((task) => !task.done);
+  const done = boardTasks.filter((task) => task.done);
+  dom.boardOpen.innerHTML = open.length ? open.map(boardCard).join("") : `<p class="history-empty">Không còn việc.</p>`;
+  dom.boardDone.innerHTML = done.length ? done.map(boardCard).join("") : `<p class="history-empty">Chưa có việc xong.</p>`;
+  dom.boardOpenCount.textContent = String(open.length);
+  dom.boardDoneCount.textContent = String(done.length);
+}
+
+async function loadBoard(): Promise<void> {
+  try {
+    const data = await api<{ tasks: Task[] }>("/api/tasks");
+    boardTasks = data.tasks;
+    renderBoard();
+  } catch (error) {
+    dom.boardOpen.innerHTML = `<p class="history-empty">${escapeHtml(error instanceof Error ? error.message : "Không tải được bảng")}</p>`;
+    dom.boardDone.innerHTML = "";
+  }
+}
+
+async function toggleBoardTask(noteId: number, index: number, done: boolean): Promise<void> {
+  const task = boardTasks.find((item) => item.noteId === noteId && item.index === index);
+  if (!task || task.done === done) return;
+  try {
+    await api(`/api/notes/${noteId}/tasks/${index}`, {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ done }),
+    });
+    task.done = done;
+    renderBoard();
+    await refresh();
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "Không đổi được trạng thái", "error");
+  }
+}
+
+async function openBoard(): Promise<void> {
+  dom.boardOpen.innerHTML = `<p class="history-empty">Đang tải...</p>`;
+  dom.boardDone.innerHTML = "";
+  showModal(dom.boardBox);
+  await loadBoard();
+}
+
 function syncNotifyButton(): void {
   const supported = "Notification" in window;
   dom.edNotify.hidden = !supported || Notification.permission === "granted";
@@ -401,8 +759,11 @@ function openEditor(note: Note | null): void {
   dom.edTags.value = note ? note.tags.join(", ") : "";
   dom.edDue.value = toLocalInput(note?.dueAt ?? null);
   setDoneDraft(note?.done ?? false);
+  setVaultDraft(note?.vault ?? false);
   dom.edHeading.textContent = note ? "SỬA GHI CHÚ" : "GHI CHÚ MỚI";
   dom.edDelete.hidden = !note;
+  dom.edHistory.hidden = !note;
+  void loadLinks(note);
   renderAttachments();
   syncNotifyButton();
   setStatus(note ? "SẴN SÀNG" : "MỚI");
@@ -418,6 +779,7 @@ function draft(): NoteInput {
     tags: parseTags(dom.edTags.value),
     done: store.doneDraft,
     dueAt: fromLocalInput(dom.edDue.value),
+    vault: dom.edVault.getAttribute("aria-pressed") === "true",
   };
 }
 
@@ -469,6 +831,9 @@ async function persist(): Promise<void> {
 
     store.editing = result.note;
     dom.edDelete.hidden = false;
+    dom.edHistory.hidden = false;
+    setVaultDraft(result.note.vault);
+    void loadLinks(result.note);
     dom.edHeading.textContent = "SỬA GHI CHÚ";
     clearDraft(result.note.id);
     clearDraft("new");
@@ -536,6 +901,169 @@ async function unarchiveNote(id: number): Promise<void> {
   }
 }
 
+let historyVersions: NoteVersion[] = [];
+let historySelected: number | null = null;
+
+function closeHistory(): void {
+  dom.historyBox.hidden = true;
+  if (dom.editor.hidden) {
+    dom.overlay.hidden = true;
+    document.body.classList.remove("modal-open");
+  }
+}
+
+function diffLines(before: string[], after: string[]): { kind: "same" | "add" | "del"; text: string }[] {
+  const n = before.length;
+  const m = after.length;
+  if (n * m > 250_000) {
+    return [
+      ...before.map((text) => ({ kind: "del" as const, text })),
+      ...after.map((text) => ({ kind: "add" as const, text })),
+    ];
+  }
+
+  const table: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      table[i]![j] = before[i] === after[j] ? table[i + 1]![j + 1]! + 1 : Math.max(table[i + 1]![j]!, table[i]![j + 1]!);
+    }
+  }
+
+  const result: { kind: "same" | "add" | "del"; text: string }[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (before[i] === after[j]) {
+      result.push({ kind: "same", text: before[i]! });
+      i += 1;
+      j += 1;
+    } else if (table[i + 1]![j]! >= table[i]![j + 1]!) {
+      result.push({ kind: "del", text: before[i]! });
+      i += 1;
+    } else {
+      result.push({ kind: "add", text: after[j]! });
+      j += 1;
+    }
+  }
+  while (i < n) result.push({ kind: "del", text: before[i++]! });
+  while (j < m) result.push({ kind: "add", text: after[j++]! });
+  return result;
+}
+
+function historyMeta(version: NoteVersion): string {
+  return [
+    version.done ? "xong" : "",
+    version.pinned ? "ghim" : "",
+    ...version.tags.map((tag) => `#${tag}`),
+    version.dueAt ? `hạn ${new Date(version.dueAt).toLocaleString("vi-VN")}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function renderHistoryDiff(version: NoteVersion): void {
+  const current = store.editing;
+  if (!current) return;
+  dom.hstTitle.textContent = `${version.title.trim() || "Chưa đặt tên"} · ${new Date(version.createdAt).toLocaleString("vi-VN")}`;
+  const before = version.bodyText.split("\n");
+  const after = current.bodyText.split("\n");
+  const lines = diffLines(before, after);
+  const changed = lines.some((line) => line.kind !== "same");
+  dom.hstDiff.innerHTML = changed
+    ? lines
+        .map(
+          (line) =>
+            `<span class="diff-line ${line.kind}">${line.kind === "add" ? "+ " : line.kind === "del" ? "- " : "  "}${escapeHtml(line.text)}</span>`,
+        )
+        .join("") +
+      (historyMeta(version)
+        ? `<span class="diff-line meta">${escapeHtml(historyMeta(version))}</span>`
+        : "")
+    : `<p class="history-empty">Không có thay đổi nội dung so với bản hiện tại.</p>${
+        historyMeta(version)
+          ? `<p class="history-empty">${escapeHtml(historyMeta(version))}</p>`
+          : ""
+      }`;
+}
+
+function renderHistory(): void {
+  if (historyVersions.length === 0) {
+    dom.hstList.innerHTML = `<p class="history-empty">Chưa có phiên bản nào.</p>`;
+    dom.hstTitle.textContent = "Chưa có lịch sử";
+    dom.hstDiff.innerHTML = `<p class="history-empty">Bản này sẽ được lưu khi bạn sửa nội dung.</p>`;
+    dom.hstRestore.disabled = true;
+    return;
+  }
+
+  dom.hstList.innerHTML = historyVersions
+    .map(
+      (version) =>
+        `<button type="button" class="history-item${historySelected === version.id ? " is-active" : ""}" data-version-id="${version.id}">
+          <span class="history-item-title">${escapeHtml(version.title.trim() || "Chưa đặt tên")}</span>
+          <span class="history-item-date">${new Date(version.createdAt).toLocaleString("vi-VN")}</span>
+        </button>`,
+    )
+    .join("");
+
+  const selected = historyVersions.find((version) => version.id === historySelected) ?? historyVersions[0]!;
+  historySelected = selected.id;
+  dom.hstRestore.disabled = false;
+  renderHistoryDiff(selected);
+}
+
+async function openHistory(): Promise<void> {
+  if (!store.editing) return;
+  await flush();
+  const note = store.editing;
+  if (!note) return;
+  historyVersions = [];
+  historySelected = null;
+  dom.hstList.innerHTML = `<p class="history-empty">Đang tải...</p>`;
+  dom.hstDiff.innerHTML = "";
+  dom.hstStatus.textContent = "ĐANG TẢI";
+  dom.hstRestore.disabled = true;
+  showModal(dom.historyBox);
+
+  try {
+    const data = await api<{ versions: NoteVersion[] }>(`/api/notes/${note.id}/versions`);
+    historyVersions = data.versions;
+    historySelected = data.versions[0]?.id ?? null;
+    dom.hstStatus.textContent = `${data.versions.length} PHIÊN BẢN`;
+    renderHistory();
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "Không tải được lịch sử", "error");
+    closeHistory();
+  }
+}
+
+async function restoreHistory(): Promise<void> {
+  if (!store.editing || !historySelected) return;
+  const selected = historyVersions.find((version) => version.id === historySelected);
+  if (!selected) return;
+  const label = selected.title.trim() || "Chưa đặt tên";
+  if (!window.confirm(`Khôi phục phiên bản "${label}"? Bản hiện tại sẽ được lưu vào lịch sử.`)) return;
+
+  try {
+    const data = await api<{ note: Note }>(`/api/notes/${store.editing.id}/versions/${historySelected}/restore`, {
+      method: "POST",
+    });
+    store.editing = data.note;
+    dom.edTitle.value = data.note.title;
+    dom.edBody.innerHTML = sanitizeHtml(data.note.body);
+    dom.edTags.value = data.note.tags.join(", ");
+    dom.edDue.value = toLocalInput(data.note.dueAt);
+    setDoneDraft(data.note.done);
+    renderAttachments();
+    void loadLinks(data.note);
+    await refresh();
+    closeHistory();
+    setStatus("ĐÃ KHÔI PHỤC");
+    toast("Đã khôi phục phiên bản");
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "Khôi phục thất bại", "error");
+  }
+}
+
 async function confirmAction(): Promise<void> {
   const action = store.pendingAction;
   store.pendingAction = null;
@@ -577,6 +1105,231 @@ async function toggleField(note: Note, field: "done" | "pinned"): Promise<void> 
     toast(error instanceof Error ? error.message : "Cập nhật thất bại", "error");
   }
 }
+
+type PaletteItem = {
+  kind: "note" | "action" | "create";
+  label: string;
+  meta: string;
+  run: () => void | Promise<void>;
+};
+
+let paletteItems: PaletteItem[] = [];
+let paletteIndex = 0;
+let paletteSeq = 0;
+let paletteTimer: number | undefined;
+
+function quickDue(value: string): string | null {
+  const now = new Date();
+  const lower = value.toLowerCase();
+  if (lower === "today" || lower === "hom-nay") {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 0).toISOString();
+  }
+  if (lower === "tomorrow" || lower === "mai") {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0).toISOString();
+  }
+  const time = value.match(/^(\d{1,2}):(\d{2})$/);
+  if (time) {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(time[1]), Number(time[2])).toISOString();
+  }
+  const date = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (date) {
+    return new Date(Number(date[1]), Number(date[2]) - 1, Number(date[3]), 9, 0).toISOString();
+  }
+  const relative = lower.match(/^\+(\d+)([dh])$/);
+  if (relative) {
+    const amount = Number(relative[1]) * (relative[2] === "d" ? 86_400_000 : 3_600_000);
+    return new Date(now.getTime() + amount).toISOString();
+  }
+  return null;
+}
+
+function parseQuick(raw: string): NoteInput & { title: string; body: string } {
+  const tokens = raw.match(/(?:[^\s"]+|"[^"]*")+/g) ?? [];
+  const words: string[] = [];
+  const tags: string[] = [];
+  let dueAt: string | null = null;
+  let pinned = false;
+  let done = false;
+
+  for (const token of tokens) {
+    if (token.startsWith("#") && token.length > 1) {
+      tags.push(token.slice(1).replace(/^"|"$/g, ""));
+    } else if (token.startsWith("@") && token.length > 1) {
+      dueAt = quickDue(token.slice(1).replace(/^"|"$/g, "")) ?? dueAt;
+    } else if (token === "!pin") {
+      pinned = true;
+    } else if (token === "!done") {
+      done = true;
+    } else {
+      words.push(token.replace(/^"|"$/g, ""));
+    }
+  }
+
+  return { title: words.join(" ").trim(), body: "", tags, pinned, done, dueAt };
+}
+
+function paletteActions(): PaletteItem[] {
+  const openFilter = (filter: Filter, q = "") => async () => {
+    closePalette();
+    store.filter = filter;
+    store.q = q;
+    dom.search.value = q;
+    await refresh();
+  };
+  return [
+    { kind: "action", label: "Ghi chú mới", meta: "Ctrl+N", run: () => { closePalette(); openEditor(null); } },
+    { kind: "action", label: "Thùng rác", meta: "is:trash", run: openFilter("trash") },
+    { kind: "action", label: "Lưu trữ", meta: "is:archived", run: openFilter("archived") },
+    { kind: "action", label: "Đang làm", meta: "is:active", run: openFilter("active") },
+    { kind: "action", label: "Tất cả ghi chú", meta: "is:all", run: openFilter("all") },
+    { kind: "action", label: "Tải dữ liệu JSON", meta: "sao lưu", run: () => { closePalette(); location.href = "/api/export?format=json"; } },
+  ];
+}
+
+function renderPalette(): void {
+  if (paletteItems.length === 0) {
+    dom.palResults.innerHTML = `<li class="pal-empty">Không có lệnh phù hợp.</li>`;
+    return;
+  }
+  paletteIndex = Math.max(0, Math.min(paletteIndex, paletteItems.length - 1));
+  dom.palResults.innerHTML = paletteItems
+    .map((item, index) => {
+      const active = index === paletteIndex;
+      return `<li class="pal-item${active ? " is-active" : ""}" role="option" aria-selected="${active}">
+        <button type="button" class="pal-btn" data-pal-index="${index}">
+          <span class="pal-kind">${item.kind === "note" ? "GHI CHÚ" : item.kind === "create" ? "TẠO" : "LỆNH"}</span>
+          <span class="pal-label">${escapeHtml(item.label)}</span>
+          <span class="pal-meta">${escapeHtml(item.meta)}</span>
+        </button>
+      </li>`;
+    })
+    .join("");
+  dom.palResults.querySelector<HTMLElement>(".is-active")?.scrollIntoView({ block: "nearest" });
+}
+
+async function refreshPalette(): Promise<void> {
+  const raw = dom.palInput.value.trim();
+  const seq = ++paletteSeq;
+  paletteIndex = 0;
+
+  if (!raw) {
+    paletteItems = paletteActions();
+    renderPalette();
+    return;
+  }
+
+  if (raw.startsWith(">")) {
+    const needle = raw.slice(1).trim().toLowerCase();
+    paletteItems = paletteActions().filter((item) => item.label.toLowerCase().includes(needle));
+    renderPalette();
+    return;
+  }
+
+  const parsed = parseQuick(raw);
+  const createItem: PaletteItem | null = parsed.title
+    ? {
+        kind: "create",
+        label: `Tạo: ${parsed.title}`,
+        meta: [(parsed.tags ?? []).map((tag) => `#${tag}`).join(" "), parsed.dueAt ? "có hạn" : "", parsed.pinned ? "ghim" : ""]
+          .filter(Boolean)
+          .join(" · ") || "Ctrl+Enter",
+        run: () => quickCapture(raw),
+      }
+    : null;
+
+  dom.palResults.innerHTML = `<li class="pal-empty">Đang tìm...</li>`;
+  try {
+    const params = new URLSearchParams({ q: raw, filter: "all", sort: "updated" });
+    const data = await api<{ notes: Note[] }>(`/api/notes?${params.toString()}`);
+    if (seq !== paletteSeq) return;
+
+    const items: PaletteItem[] = data.notes.slice(0, 8).map((note) => ({
+      kind: "note",
+      label: note.title.trim() || "Chưa đặt tên",
+      meta: [note.done ? "xong" : "", note.pinned ? "ghim" : "", ...note.tags.map((tag) => `#${tag}`)].filter(Boolean).join(" · ") || new Date(note.updatedAt).toLocaleDateString("vi-VN"),
+      run: () => { closePalette(); openEditor(note); },
+    }));
+
+    paletteItems = createItem ? (items.length ? [...items, createItem] : [createItem]) : items;
+    renderPalette();
+  } catch {
+    if (seq !== paletteSeq) return;
+    paletteItems = createItem ? [createItem] : [];
+    renderPalette();
+  }
+}
+
+function openPalette(prefill = ""): void {
+  dom.palInput.value = prefill;
+  showModal(dom.palette);
+  dom.palInput.focus();
+  dom.palInput.select();
+  void refreshPalette();
+}
+
+function closePalette(): void {
+  paletteSeq += 1;
+  dom.palette.hidden = true;
+  if (dom.editor.hidden && dom.confirmBox.hidden) {
+    dom.overlay.hidden = true;
+    document.body.classList.remove("modal-open");
+  }
+}
+
+async function quickCapture(raw: string): Promise<void> {
+  const parsed = parseQuick(raw);
+  if (!parsed.title.trim()) {
+    toast("Nhập nội dung trước khi tạo", "error");
+    return;
+  }
+  try {
+    const result = await api<{ note: Note }>("/api/notes", {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify(parsed),
+    });
+    closePalette();
+    await refresh();
+    toast(`Đã tạo: ${result.note.title.trim() || "ghi chú"}`);
+  } catch (error) {
+    toast(error instanceof Error ? error.message : "Tạo nhanh thất bại", "error");
+  }
+}
+
+function runPaletteItem(index = paletteIndex): void {
+  const item = paletteItems[index];
+  if (item) void item.run();
+}
+
+dom.palInput.addEventListener("input", () => {
+  window.clearTimeout(paletteTimer);
+  paletteTimer = window.setTimeout(() => void refreshPalette(), 160);
+});
+
+dom.palInput.addEventListener("keydown", (event) => {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const direction = event.key === "ArrowDown" ? 1 : -1;
+    paletteIndex = (paletteIndex + direction + paletteItems.length) % Math.max(1, paletteItems.length);
+    renderPalette();
+    return;
+  }
+  if (event.key === "Enter") {
+    event.preventDefault();
+    if (event.ctrlKey || event.metaKey || event.shiftKey) {
+      void quickCapture(dom.palInput.value.trim());
+      return;
+    }
+    runPaletteItem();
+  }
+  if (event.key === "Escape") closePalette();
+});
+
+dom.palResults.addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-pal-index]");
+  if (!button) return;
+  runPaletteItem(Number(button.dataset.palIndex));
+});
 
 let searchTimer: number | undefined;
 
@@ -654,6 +1407,26 @@ dom.win.addEventListener("click", (event) => {
     return;
   }
 
+  if (actionEl.dataset.act === "palette") {
+    openPalette();
+    return;
+  }
+
+  if (actionEl.dataset.act === "daily") {
+    void openDaily();
+    return;
+  }
+
+  if (actionEl.dataset.act === "review") {
+    void openReview();
+    return;
+  }
+
+  if (actionEl.dataset.act === "board") {
+    void openBoard();
+    return;
+  }
+
   if (actionEl.dataset.act === "import") {
     dom.importFile.click();
     return;
@@ -678,6 +1451,20 @@ dom.win.addEventListener("click", (event) => {
     store.tag = store.tag === tagPill.dataset.tag ? null : tagPill.dataset.tag;
     void refresh();
   }
+});
+
+dom.saveSearch.addEventListener("click", saveCurrentSearch);
+dom.smartList.addEventListener("click", (event) => {
+  const target = event.target as HTMLElement;
+  const del = target.closest<HTMLButtonElement>("[data-smart-del]");
+  if (del?.dataset.smartDel) {
+    saveSmart(loadSmart().filter((item) => item.id !== del.dataset.smartDel));
+    renderSmart();
+    return;
+  }
+  const button = target.closest<HTMLButtonElement>("[data-smart-id]");
+  const item = button ? loadSmart().find((candidate) => candidate.id === button.dataset.smartId) : null;
+  if (item) applySmart(item);
 });
 
 dom.sort.addEventListener("change", () => {
@@ -714,10 +1501,26 @@ tools?.addEventListener("mousedown", (event) => {
   if ((event.target as HTMLElement).closest("button.tool")) event.preventDefault();
 });
 tools?.addEventListener("click", (event) => {
-  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-cmd]");
-  if (!button?.dataset.cmd) return;
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-cmd], button[data-checklist]");
+  if (!button) return;
+  if (button.dataset.checklist) {
+    insertChecklist();
+    return;
+  }
+  if (!button.dataset.cmd) return;
   runCommand(button.dataset.cmd, button.dataset.value);
 });
+
+function insertChecklist(): void {
+  dom.edBody.focus();
+  if (savedRange) {
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(savedRange);
+  }
+  document.execCommand("insertHTML", false, '<ul class="checklist"><li data-check="false">Việc mới</li></ul>');
+  scheduleSave();
+}
 
 dom.edSize.addEventListener("change", () => {
   if (dom.edSize.value) runCommand("fontSize", dom.edSize.value);
@@ -782,6 +1585,30 @@ dom.edNotify.addEventListener("click", () => {
   });
 });
 
+async function extractMedia(file: Attachment, kind: "ocr" | "transcribe"): Promise<void> {
+  if (!store.editing) return;
+  setStatus(kind === "ocr" ? "ĐANG OCR..." : "ĐANG CHÉP LỜI...");
+  try {
+    const data = await api<{ text: string }>(`/api/attachments/${file.id}/${kind}`, { method: "POST" });
+    if (!data.text.trim()) {
+      setStatus("KHÔNG CÓ CHỮ");
+      toast("Không nhận được nội dung", "error");
+      return;
+    }
+    const paragraphs = data.text
+      .split(/\n{2,}/)
+      .map((line) => `<p>${escapeHtml(line).replace(/\n/g, "<br>")}</p>`)
+      .join("");
+    dom.edBody.insertAdjacentHTML("beforeend", `<h3>${kind === "ocr" ? "OCR" : "CHÉP LỜI"}: ${escapeHtml(file.name)}</h3>${paragraphs}`);
+    scheduleSave(0);
+    setStatus("ĐÃ THÊM NỘI DUNG");
+    toast(kind === "ocr" ? "Đã OCR vào ghi chú" : "Đã thêm bản chép lời");
+  } catch (error) {
+    setStatus("THẤT BẠI", "error");
+    toast(error instanceof Error ? error.message : "Không xử lý được tệp", "error");
+  }
+}
+
 async function uploadFiles(files: File[]): Promise<void> {
   if (files.length === 0) return;
   if (!store.editing) await flush();
@@ -822,7 +1649,18 @@ dom.edFile.addEventListener("change", () => {
   void uploadFiles(files);
 });
 
+dom.edLinks.addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-link-id]");
+  if (button?.dataset.linkId) void openLinkedNote(Number(button.dataset.linkId));
+});
+
 dom.edAttachments.addEventListener("click", (event) => {
+  const media = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-media-kind]");
+  if (media?.dataset.mediaId && store.editing) {
+    const file = store.editing.attachments.find((item) => item.id === Number(media.dataset.mediaId));
+    if (file) void extractMedia(file, media.dataset.mediaKind === "ocr" ? "ocr" : "transcribe");
+    return;
+  }
   const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-attachment-delete]");
   if (!button || !store.editing) return;
   const id = Number(button.dataset.attachmentDelete);
@@ -844,6 +1682,15 @@ dom.edDone.addEventListener("click", () => {
   scheduleSave(0);
 });
 
+dom.edVault.addEventListener("click", () => {
+  if (!vaultEnabled) {
+    toast("Đặt SOTAY_VAULT_KEY rồi khởi động lại để dùng khoá", "error");
+    return;
+  }
+  setVaultDraft(dom.edVault.getAttribute("aria-pressed") !== "true");
+  scheduleSave(0);
+});
+
 dom.edSave.addEventListener("click", () => {
   void flush().then(() => {
     if (lastSaveFailed) return;
@@ -861,8 +1708,80 @@ dom.edDelete.addEventListener("click", () => {
   if (store.editing) askDelete(store.editing);
 });
 
+dom.edHistory.addEventListener("click", () => void openHistory());
+dom.hstList.addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-version-id]");
+  if (!button) return;
+  historySelected = Number(button.dataset.versionId);
+  renderHistory();
+});
+dom.hstRestore.addEventListener("click", () => void restoreHistory());
+dom.historyBox.querySelector("[data-act='close-history']")?.addEventListener("click", closeHistory);
+dom.historyBox.querySelector("#hst-close")?.addEventListener("click", closeHistory);
+dom.reviewList.addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-review-id]");
+  if (button?.dataset.reviewId) void reviewNote(Number(button.dataset.reviewId));
+});
+dom.reviewBox.querySelector("[data-act='close-review']")?.addEventListener("click", closeReview);
+dom.reviewBox.querySelector("#review-close")?.addEventListener("click", closeReview);
+
+dom.boardBox.querySelector("[data-act='close-board']")?.addEventListener("click", closeBoard);
+dom.boardBox.querySelector("#board-close")?.addEventListener("click", closeBoard);
+dom.boardBox.addEventListener("click", (event) => {
+  const card = (event.target as HTMLElement).closest<HTMLElement>(".board-card");
+  if (!card) return;
+  void toggleBoardTask(Number(card.dataset.boardNote), Number(card.dataset.boardIndex), card.dataset.boardDone !== "true");
+});
+dom.boardBox.addEventListener("dragstart", (event) => {
+  const card = (event.target as HTMLElement).closest<HTMLElement>(".board-card");
+  if (!card || !event.dataTransfer) return;
+  event.dataTransfer.setData("text/plain", `${card.dataset.boardNote}:${card.dataset.boardIndex}`);
+  event.dataTransfer.effectAllowed = "move";
+});
+dom.boardBox.addEventListener("dragover", (event) => {
+  const column = (event.target as HTMLElement).closest<HTMLElement>(".board-col");
+  if (!column) return;
+  event.preventDefault();
+  column.classList.add("is-over");
+});
+dom.boardBox.addEventListener("dragleave", (event) => {
+  const column = (event.target as HTMLElement).closest<HTMLElement>(".board-col");
+  if (column && !column.contains(event.relatedTarget as Node | null)) column.classList.remove("is-over");
+});
+dom.boardBox.addEventListener("drop", (event) => {
+  const column = (event.target as HTMLElement).closest<HTMLElement>(".board-col");
+  if (!column || !event.dataTransfer) return;
+  event.preventDefault();
+  column.classList.remove("is-over");
+  const raw = event.dataTransfer.getData("text/plain");
+  const [rawNote, rawIndex] = raw.split(":");
+  const noteId = Number(rawNote);
+  const index = Number(rawIndex);
+  if (!Number.isFinite(noteId) || !Number.isFinite(index)) return;
+  void toggleBoardTask(noteId, index, column.dataset.boardDone === "true");
+});
+
 dom.editor.querySelector("[data-act='close-editor']")?.addEventListener("click", () => void closeEditor());
-dom.overlay.addEventListener("click", () => void closeEditor());
+dom.palette.querySelector("[data-act='close-palette']")?.addEventListener("click", closePalette);
+dom.overlay.addEventListener("click", () => {
+  if (!dom.palette.hidden) {
+    closePalette();
+    return;
+  }
+  if (!dom.historyBox.hidden) {
+    closeHistory();
+    return;
+  }
+  if (!dom.reviewBox.hidden) {
+    closeReview();
+    return;
+  }
+  if (!dom.boardBox.hidden) {
+    closeBoard();
+    return;
+  }
+  void closeEditor();
+});
 dom.confirmBox.querySelector("[data-act='cancel-confirm']")?.addEventListener("click", hideModals);
 dom.cfCancel.addEventListener("click", hideModals);
 dom.cfOk.addEventListener("click", () => void confirmAction());
@@ -892,8 +1811,7 @@ document.addEventListener("keydown", (event) => {
 
   if (meta && key === "k") {
     event.preventDefault();
-    dom.search.focus();
-    dom.search.select();
+    openPalette();
     return;
   }
 
@@ -912,7 +1830,15 @@ document.addEventListener("keydown", (event) => {
   }
 
   if (event.key === "Escape") {
-    if (!dom.confirmBox.hidden) {
+    if (!dom.palette.hidden) {
+      closePalette();
+    } else if (!dom.historyBox.hidden) {
+      closeHistory();
+    } else if (!dom.reviewBox.hidden) {
+      closeReview();
+    } else if (!dom.boardBox.hidden) {
+      closeBoard();
+    } else if (!dom.confirmBox.hidden) {
       hideModals();
     } else if (!dom.editor.hidden) {
       void closeEditor();
@@ -938,6 +1864,7 @@ window.addEventListener("beforeunload", () => {
 
 window.addEventListener("online", () => {
   if (!dom.editor.hidden && lastSaveFailed) void flush();
+  void flushOutbox();
 });
 
 const NOTIFIED_KEY = "retro-notes-notified";
@@ -1010,4 +1937,14 @@ syncNotifyButton();
 tickClock();
 window.setInterval(tickClock, 15_000);
 void checkReminders().catch(() => undefined);
+void flushOutbox();
+void api<{ ready: boolean }>("/api/vault")
+  .then((data) => {
+    vaultEnabled = data.ready;
+    setVaultDraft(false);
+  })
+  .catch(() => undefined);
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+}
 render();

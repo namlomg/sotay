@@ -27,6 +27,17 @@ declare const Bun: {
     logs: unknown[];
     outputs: { path: string; kind: string }[];
   }>;
+  spawn(options: {
+    cmd: string[];
+    stdout?: "pipe" | "inherit";
+    stderr?: "pipe" | "inherit";
+    cwd?: string;
+  }): {
+    exited: Promise<number>;
+    stdout: ReadableStream<Uint8Array>;
+    stderr: ReadableStream<Uint8Array>;
+    kill(): void;
+  };
 };
 
 declare const process: {
@@ -59,12 +70,40 @@ declare module "bun:sqlite" {
   }
 }
 
+declare module "node:crypto" {
+  type NodeBuffer = Uint8Array & { toString(encoding?: string): string };
+  type Hash = { update(data: string | Uint8Array): Hash; digest(): NodeBuffer };
+  type Cipher = {
+    update(data: string, inputEncoding?: string, outputEncoding?: string): string;
+    final(outputEncoding?: string): string;
+    getAuthTag(): NodeBuffer;
+  };
+  type Decipher = {
+    update(data: string, inputEncoding?: string, outputEncoding?: string): string;
+    final(outputEncoding?: string): string;
+    setAuthTag(tag: Uint8Array): void;
+  };
+  export function createHash(algorithm: string): Hash;
+  export function randomBytes(size: number): NodeBuffer;
+  export function createCipheriv(algorithm: string, key: Uint8Array, iv: Uint8Array): Cipher;
+  export function createDecipheriv(algorithm: string, key: Uint8Array, iv: Uint8Array): Decipher;
+}
+
 declare module "node:fs" {
   export function mkdirSync(path: string, options?: { recursive?: boolean }): string | undefined;
   export function readdirSync(path: string): string[];
+  export function readFileSync(path: string, encoding: "utf8"): string;
+  export function renameSync(oldPath: string, newPath: string): void;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function existsSync(path: string): boolean;
   export function statSync(path: string): { size: number; mtimeMs: number; isFile(): boolean; isDirectory(): boolean };
   export function copyFileSync(source: string, destination: string): void;
   export function unlinkSync(path: string): void;
+  export function watch(path: string, listener: () => void): { close(): void };
+}
+
+declare module "node:path" {
+  export function basename(path: string, suffix?: string): string;
+  export function extname(path: string): string;
+  export function join(...parts: string[]): string;
 }

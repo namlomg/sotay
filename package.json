@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "sotay": "scripts/cli.ts"
+  },
   "scripts": {
     "dev": "bun scripts/dev.ts",
     "dev:server": "bun --watch src/server.ts",
@@ -10,6 +13,7 @@
     "build": "bun src/build-client.ts",
     "seed": "bun scripts/seed.ts",
     "demo": "bun scripts/demo.ts",
+    "cli": "bun scripts/cli.ts",
     "test": "bun test"
   }
 }

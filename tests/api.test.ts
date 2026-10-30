@@ -244,6 +244,47 @@ describe("xuất nhập dữ liệu", () => {
     expect((await call("/api/import", send("POST", { schemaVersion: 99, notes: [] }))).status).toBe(400);
     expect((await call("/api/import", send("POST", { schemaVersion: 2 }))).status).toBe(400);
   });
+
+  test("lịch sử phiên bản qua API", async () => {
+    const note = store.createNote({ title: "Gốc", body: "cũ" });
+    const list = await call(`/api/notes/${note.id}/versions`);
+    expect(list.status).toBe(200);
+    const first = (await list.json()) as { versions: { id: number; title: string }[] };
+    expect(first.versions).toHaveLength(1);
+
+    await call(`/api/notes/${note.id}`, send("PATCH", { title: "Mới", body: "mới" }));
+    const restored = await call(`/api/notes/${note.id}/versions/${first.versions[0]!.id}/restore`, { method: "POST" });
+    expect(restored.status).toBe(200);
+    const data = (await restored.json()) as { note: { title: string; body: string } };
+    expect(data.note.title).toBe("Gốc");
+    expect(data.note.body).toBe("cũ");
+    expect((await call(`/api/notes/${note.id}/versions/99999/restore`, { method: "POST" })).status).toBe(404);
+  });
+
+  test("toán hạng tìm kiếm tag/is/due", async () => {
+    const due = new Date(Date.now() + 86_400_000).toISOString();
+    const match = store.createNote({ title: "Việc gấp", tags: ["việc"], dueAt: due });
+    store.createNote({ title: "Việc xong", tags: ["việc"], dueAt: due, done: true });
+
+    const response = await call(`/api/notes?q=${encodeURIComponent("is:active tag:việc due:week")}`);
+    expect(response.status).toBe(200);
+    const data = (await response.json()) as { notes: { id: number }[] };
+    expect(data.notes.map((note) => note.id)).toEqual([match.id]);
+  });
+
+  test("lọc ghim và quá hạn", async () => {
+    const pinned = store.createNote({ title: "Ghim", pinned: true });
+    const overdue = store.createNote({ title: "Trễ", dueAt: new Date(Date.now() - 3_600_000).toISOString() });
+    const pinnedList = (await (await call(`/api/notes?q=${encodeURIComponent("is:pinned")}`)).json()) as {
+      notes: { id: number }[];
+    };
+    expect(pinnedList.notes.map((note) => note.id)).toEqual([pinned.id]);
+
+    const dueList = (await (await call(`/api/notes?q=${encodeURIComponent("due:overdue")}`)).json()) as {
+      notes: { id: number }[];
+    };
+    expect(dueList.notes.map((note) => note.id)).toEqual([overdue.id]);
+  });
 });
 
 describe("trang HTML", () => {

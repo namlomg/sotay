@@ -15,6 +15,20 @@ describe("ghi chú", () => {
     expect(store.getNote(note.id)?.body).toBe("2 hộp");
   });
 
+  test("lịch sử phiên bản và khôi phục", () => {
+    const note = store.createNote({ title: "Bản gốc", body: "nội dung cũ" });
+    expect(store.listVersions(note.id)).toHaveLength(1);
+
+    store.updateNote(note.id, { title: "Bản sửa", body: "nội dung mới" });
+    expect(store.getNote(note.id)?.title).toBe("Bản sửa");
+
+    const first = store.listVersions(note.id)[0]!;
+    const restored = store.restoreVersion(note.id, first.id);
+    expect(restored?.title).toBe("Bản gốc");
+    expect(restored?.body).toBe("nội dung cũ");
+    expect(store.restoreVersion(note.id, 99999)).toBeNull();
+  });
+
   test("cập nhật từng phần, giữ nguyên phần không truyền", () => {
     const note = store.createNote({ title: "A", body: "B" });
     const updated = store.updateNote(note.id, { done: true });

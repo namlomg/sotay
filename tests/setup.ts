@@ -37,3 +37,4 @@ for (const name of attachmentEntries) {
 }
 
 process.env["DB_PATH"] = `${DATA_DIR}/test-${process.pid}.db`;
+process.env["SOTAY_VAULT_KEY"] = "test-vault-key";

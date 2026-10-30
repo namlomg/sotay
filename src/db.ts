@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync, rmSync, unlinkSync } from "node:fs";
 import { htmlToText, plainTextToHtml, sanitizeHtml } from "./shared/html.ts";
-import type { Attachment, Filter, ListOptions, Note, NoteInput, Stats, TagCount } from "./shared/types.ts";
+import { decryptText, encryptText, vaultReady } from "./vault.ts";
+import type { Attachment, Filter, ListOptions, Note, NoteInput, NoteVersion, Stats, TagCount, Task } from "./shared/types.ts";
 
 export const DB_PATH = Bun.env["DB_PATH"] ?? "data/notes.db";
 
@@ -117,6 +118,7 @@ type RawNote = {
   updated_at: string;
   deleted_at: string | null;
   archived_at: string | null;
+  vault: number;
   tag_csv: string | null;
   snippet: string | null;
 };
@@ -243,19 +245,87 @@ if (userVersion() < 5) {
   db.exec("CREATE INDEX IF NOT EXISTS idx_notes_archive ON notes (archived_at); PRAGMA user_version = 5;");
 }
 
+if (userVersion() < 6) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS note_versions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      note_id INTEGER NOT NULL REFERENCES notes (id) ON DELETE CASCADE,
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL DEFAULT '',
+      body_text TEXT NOT NULL DEFAULT '',
+      tags TEXT NOT NULL DEFAULT '',
+      done INTEGER NOT NULL DEFAULT 0,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      due_at TEXT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_note_versions_note ON note_versions (note_id, id DESC);
+    PRAGMA user_version = 6;
+  `);
+}
+
+if (userVersion() < 7) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS note_links (
+      source_id INTEGER NOT NULL REFERENCES notes (id) ON DELETE CASCADE,
+      target_title TEXT NOT NULL,
+      target_fold TEXT NOT NULL,
+      target_id INTEGER NULL REFERENCES notes (id) ON DELETE SET NULL,
+      PRIMARY KEY (source_id, target_fold)
+    );
+    CREATE INDEX IF NOT EXISTS idx_note_links_target ON note_links (target_fold, target_id);
+    PRAGMA user_version = 7;
+  `);
+
+  const rows = db.query<{ id: number; body_text: string }>("SELECT id, body_text FROM notes").all();
+  const insert = db.query("INSERT OR IGNORE INTO note_links (source_id, target_title, target_fold) VALUES (?, ?, ?)");
+  for (const row of rows) {
+    for (const title of extractWikiTitles(row.body_text)) {
+      insert.run(row.id, title, foldVietnamese(title));
+    }
+  }
+}
+
+if (userVersion() < 8) {
+  const noteColumns = db.query<{ name: string }>("PRAGMA table_info(notes)").all().map((row) => row.name);
+  if (!noteColumns.includes("vault")) {
+    db.exec("ALTER TABLE notes ADD COLUMN vault INTEGER NOT NULL DEFAULT 0 CHECK (vault IN (0, 1));");
+  }
+  const versionColumns = db.query<{ name: string }>("PRAGMA table_info(note_versions)").all().map((row) => row.name);
+  if (!versionColumns.includes("vault")) {
+    db.exec("ALTER TABLE note_versions ADD COLUMN vault INTEGER NOT NULL DEFAULT 0;");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_notes_vault ON notes (vault); PRAGMA user_version = 8;");
+}
+
 const TAG_CSV = `(SELECT group_concat(t.name, ',')
   FROM note_tags nt
   JOIN tags t ON t.id = nt.tag_id
   WHERE nt.note_id = n.id)`;
 
-const BASE_COLUMNS = `n.id, n.title, n.body, n.body_text, n.due_at, n.done, n.pinned, n.created_at, n.updated_at, n.deleted_at, n.archived_at, ${TAG_CSV} AS tag_csv`;
+const BASE_COLUMNS = `n.id, n.title, n.body, n.body_text, n.due_at, n.done, n.pinned, n.created_at, n.updated_at, n.deleted_at, n.archived_at, n.vault, ${TAG_CSV} AS tag_csv`;
 
 function toNote(row: RawNote): Note {
+  const vault = row.vault === 1;
+  let title = row.title;
+  let body = row.body;
+  let bodyText = row.body_text;
+  if (vault) {
+    try {
+      title = decryptText(row.title);
+      body = decryptText(row.body);
+      bodyText = htmlToText(body);
+    } catch {
+      title = "[KHOÁ] Không mở được ghi chú";
+      body = "<p>Kiểm tra biến môi trường SOTAY_VAULT_KEY rồi khởi động lại.</p>";
+      bodyText = "Kiểm tra biến môi trường SOTAY_VAULT_KEY rồi khởi động lại.";
+    }
+  }
   return {
     id: row.id,
-    title: row.title,
-    body: row.body,
-    bodyText: row.body_text,
+    title,
+    body,
+    bodyText,
     tags: row.tag_csv ? row.tag_csv.split(",").filter(Boolean) : [],
     done: row.done === 1,
     pinned: row.pinned === 1,
@@ -264,6 +334,7 @@ function toNote(row: RawNote): Note {
     deletedAt: row.deleted_at ?? null,
     archivedAt: row.archived_at ?? null,
     dueAt: row.due_at ?? null,
+    vault,
     attachments: [],
     snippet: row.snippet ?? null,
   };
@@ -370,7 +441,29 @@ export function listNotes(options: ListOptions = {}): Note[] {
     params.push(options.tag);
   }
 
+  if (options.pinned) where.push("n.pinned = 1");
+
+  if (options.due) {
+    const now = new Date();
+    if (options.due === "none") {
+      where.push("n.due_at IS NULL");
+    } else if (options.due === "overdue") {
+      where.push("n.due_at IS NOT NULL AND n.due_at < ? AND n.done = 0");
+      params.push(now.toISOString());
+    } else if (options.due === "today") {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const end = new Date(start.getTime() + 86_400_000);
+      where.push("n.due_at >= ? AND n.due_at < ?");
+      params.push(start.toISOString(), end.toISOString());
+    } else {
+      const end = new Date(now.getTime() + 7 * 86_400_000);
+      where.push("n.due_at >= ? AND n.due_at < ?");
+      params.push(now.toISOString(), end.toISOString());
+    }
+  }
+
   if (query) {
+    where.push("n.vault = 0");
     const match = toFtsQuery(query);
     if (match) {
       where.push("notes_fts MATCH ?");
@@ -408,6 +501,200 @@ export function getNote(id: number): Note | null {
   return row ? mapNotes([row])[0]! : null;
 }
 
+type RawVersion = {
+  id: number;
+  note_id: number;
+  title: string;
+  body: string;
+  body_text: string;
+  tags: string;
+  done: number;
+  pinned: number;
+  due_at: string | null;
+  vault: number;
+  created_at: string;
+};
+
+const VERSION_INTERVAL_MS = 5 * 60_000;
+const VERSION_KEEP = 100;
+
+function sameVersion(a: Note, b: NoteVersion): boolean {
+  return (
+    a.title === b.title &&
+    a.body === b.body &&
+    a.done === b.done &&
+    a.pinned === b.pinned &&
+    (a.dueAt ?? null) === (b.dueAt ?? null) &&
+    a.tags.join(",") === b.tags.join(",")
+  );
+}
+
+function toVersion(row: RawVersion): NoteVersion {
+  const vault = row.vault === 1;
+  let title = row.title;
+  let body = row.body;
+  let bodyText = row.body_text;
+  if (vault) {
+    try {
+      title = decryptText(row.title);
+      body = decryptText(row.body);
+      bodyText = htmlToText(body);
+    } catch {
+      title = "[KHOÁ] Không mở được phiên bản";
+      body = "";
+      bodyText = "";
+    }
+  }
+  return {
+    id: row.id,
+    noteId: row.note_id,
+    title,
+    body,
+    bodyText,
+    tags: row.tags ? row.tags.split(",").filter(Boolean) : [],
+    done: row.done === 1,
+    pinned: row.pinned === 1,
+    dueAt: row.due_at ?? null,
+    vault,
+    createdAt: row.created_at,
+  };
+}
+
+export function snapshotNote(id: number, force = false): NoteVersion | null {
+  const note = getNote(id);
+  if (!note) return null;
+  const latestRow = db
+    .query<RawVersion>("SELECT * FROM note_versions WHERE note_id = ? ORDER BY id DESC LIMIT 1")
+    .get(id);
+  const latest = latestRow ? toVersion(latestRow) : null;
+  if (latest) {
+    if (sameVersion(note, latest)) return latest;
+    if (!force && Date.now() - Date.parse(latest.createdAt) < VERSION_INTERVAL_MS) return latest;
+  }
+
+  const createdAt = new Date().toISOString();
+  const protectedVersion = protectFields(note.title, note.body, note.bodyText, note.vault);
+  const result = db
+    .query(
+      "INSERT INTO note_versions (note_id, title, body, body_text, tags, done, pinned, due_at, vault, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      id,
+      protectedVersion.title,
+      protectedVersion.body,
+      protectedVersion.body_text,
+      note.tags.join(","),
+      note.done ? 1 : 0,
+      note.pinned ? 1 : 0,
+      note.dueAt,
+      protectedVersion.vault,
+      createdAt,
+    );
+  db.query(
+    `DELETE FROM note_versions WHERE note_id = ? AND id NOT IN (
+      SELECT id FROM note_versions WHERE note_id = ? ORDER BY id DESC LIMIT ${VERSION_KEEP}
+    )`,
+  ).run(id, id);
+  const row = db
+    .query<RawVersion>("SELECT * FROM note_versions WHERE id = ?")
+    .get(Number(result.lastInsertRowid));
+  return row ? toVersion(row) : null;
+}
+
+export function listVersions(noteId: number): NoteVersion[] {
+  return db
+    .query<RawVersion>("SELECT * FROM note_versions WHERE note_id = ? ORDER BY id DESC LIMIT 100")
+    .all(noteId)
+    .map(toVersion);
+}
+
+export function extractWikiTitles(text: string): string[] {
+  const found = new Set<string>();
+  for (const match of text.matchAll(/\[\[([^\[\]\n]{1,120})\]\]/g)) {
+    const title = match[1]?.trim();
+    if (title) found.add(title);
+    if (found.size >= 50) break;
+  }
+  return [...found];
+}
+
+function resolveWikiTitle(title: string): number | null {
+  const row = db
+    .query<{ id: number }>("SELECT id FROM notes WHERE title_fold = ? AND deleted_at IS NULL ORDER BY id ASC LIMIT 1")
+    .get(foldVietnamese(title));
+  return row?.id ?? null;
+}
+
+function refreshWikiLinks(sourceId: number, bodyText: string): void {
+  db.query("DELETE FROM note_links WHERE source_id = ?").run(sourceId);
+  const insert = db.query(
+    "INSERT OR IGNORE INTO note_links (source_id, target_title, target_fold, target_id) VALUES (?, ?, ?, ?)",
+  );
+  for (const title of extractWikiTitles(bodyText)) {
+    insert.run(sourceId, title, foldVietnamese(title), resolveWikiTitle(title));
+  }
+}
+
+export function noteLinks(noteId: number): {
+  backlinks: { id: number; title: string }[];
+  outgoing: { title: string; id: number | null }[];
+} {
+  const note = getNote(noteId);
+  if (!note) return { backlinks: [], outgoing: [] };
+  const fold = foldVietnamese(note.title);
+  const backlinks = db
+    .query<{ id: number; title: string; vault: number }>(
+      `SELECT DISTINCT n.id, n.title, n.vault
+       FROM note_links l
+       JOIN notes n ON n.id = l.source_id
+       WHERE n.deleted_at IS NULL AND n.id != ? AND (l.target_fold = ? OR l.target_id = ?)
+       ORDER BY n.updated_at DESC
+       LIMIT 50`,
+    )
+    .all(noteId, fold, noteId)
+    .map((row) => {
+      let title = row.title;
+      if (row.vault === 1) {
+        try {
+          title = decryptText(row.title);
+        } catch {
+          title = "[KHOÁ]";
+        }
+      }
+      return { id: row.id, title };
+    });
+
+  const outgoing = db
+    .query<{ target_title: string; target_id: number | null }>(
+      "SELECT target_title, target_id FROM note_links WHERE source_id = ? ORDER BY target_title COLLATE NOCASE",
+    )
+    .all(noteId)
+    .map((row) => ({ title: row.target_title, id: row.target_id ?? resolveWikiTitle(row.target_title) }));
+
+  return { backlinks, outgoing };
+}
+
+export function restoreVersion(noteId: number, versionId: number): Note | null {
+  const version = db
+    .query<RawVersion>("SELECT * FROM note_versions WHERE id = ? AND note_id = ?")
+    .get(versionId, noteId);
+  if (!version) return null;
+  if (!getNote(noteId)) return null;
+  const versionNote = toVersion(version);
+
+  snapshotNote(noteId, true);
+  const updated = updateNote(noteId, {
+    title: versionNote.title,
+    body: versionNote.body,
+    tags: versionNote.tags,
+    done: versionNote.done,
+    pinned: versionNote.pinned,
+    dueAt: versionNote.dueAt,
+    vault: versionNote.vault,
+  });
+  return updated;
+}
+
 export function listAllNotes(): Note[] {
   return mapNotes(
     db.query<RawNote>(`SELECT ${BASE_COLUMNS}, NULL AS snippet FROM notes n ORDER BY n.id ASC`).all(),
@@ -429,6 +716,28 @@ export type ImportedNoteInput = NoteInput & {
   id?: number;
 };
 
+function protectFields(title: string, body: string, bodyText: string, vault: boolean) {
+  if (!vault) {
+    return {
+      title,
+      title_fold: foldVietnamese(title),
+      body,
+      body_text: bodyText,
+      body_fold: foldVietnamese(bodyText),
+      vault: 0,
+    };
+  }
+  if (!vaultReady()) throw new Error("Chưa đặt SOTAY_VAULT_KEY nên không lưu được ghi chú khoá");
+  return {
+    title: encryptText(title),
+    title_fold: "",
+    body: encryptText(body),
+    body_text: "",
+    body_fold: "",
+    vault: 1,
+  };
+}
+
 function prepareBody(body: string | undefined): { body: string; bodyText: string } {
   const html = sanitizeHtml(body ?? "");
   return { body: html, bodyText: htmlToText(html) };
@@ -441,12 +750,13 @@ export function importNote(input: ImportedNoteInput): Note | null {
 
   const prepared = prepareBody(input.body);
   const title = input.title ?? "";
+  const fields = protectFields(title, prepared.body, prepared.bodyText, input.vault === true);
   const values = [
-    title,
-    foldVietnamese(title),
-    prepared.body,
-    prepared.bodyText,
-    foldVietnamese(prepared.bodyText),
+    fields.title,
+    fields.title_fold,
+    fields.body,
+    fields.body_text,
+    fields.body_fold,
     input.done ? 1 : 0,
     input.pinned ? 1 : 0,
     input.createdAt,
@@ -454,23 +764,25 @@ export function importNote(input: ImportedNoteInput): Note | null {
     input.deletedAt,
     input.archivedAt ?? null,
     input.dueAt ?? null,
+    fields.vault,
   ] as const;
 
   const result =
     id !== undefined
       ? db
           .query(
-            "INSERT INTO notes (id, title, title_fold, body, body_text, body_fold, done, pinned, created_at, updated_at, deleted_at, archived_at, due_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO notes (id, title, title_fold, body, body_text, body_fold, done, pinned, created_at, updated_at, deleted_at, archived_at, due_at, vault) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           )
           .run(id, ...values)
       : db
           .query(
-            "INSERT INTO notes (title, title_fold, body, body_text, body_fold, done, pinned, created_at, updated_at, deleted_at, archived_at, due_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO notes (title, title_fold, body, body_text, body_fold, done, pinned, created_at, updated_at, deleted_at, archived_at, due_at, vault) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           )
           .run(...values);
 
   const noteId = Number(result.lastInsertRowid);
   if (input.tags && input.tags.length > 0) setTags(noteId, input.tags);
+  refreshWikiLinks(noteId, prepared.bodyText);
   return getNote(noteId);
 }
 
@@ -478,25 +790,29 @@ export function createNote(input: NoteInput): Note {
   const now = new Date().toISOString();
   const prepared = prepareBody(input.body);
   const title = input.title ?? "";
+  const fields = protectFields(title, prepared.body, prepared.bodyText, input.vault === true);
   const result = db
     .query(
-      "INSERT INTO notes (title, title_fold, body, body_text, body_fold, done, pinned, created_at, updated_at, due_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO notes (title, title_fold, body, body_text, body_fold, done, pinned, created_at, updated_at, due_at, vault) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .run(
-      title,
-      foldVietnamese(title),
-      prepared.body,
-      prepared.bodyText,
-      foldVietnamese(prepared.bodyText),
+      fields.title,
+      fields.title_fold,
+      fields.body,
+      fields.body_text,
+      fields.body_fold,
       input.done ? 1 : 0,
       input.pinned ? 1 : 0,
       now,
       now,
       input.dueAt ?? null,
+      fields.vault,
     );
 
   const id = Number(result.lastInsertRowid);
   if (input.tags && input.tags.length > 0) setTags(id, input.tags);
+  refreshWikiLinks(id, prepared.bodyText);
+  snapshotNote(id, true);
 
   return getNote(id)!;
 }
@@ -504,6 +820,7 @@ export function createNote(input: NoteInput): Note {
 export function updateNote(id: number, patch: NoteInput): Note | null {
   const existing = getNote(id);
   if (!existing) return null;
+  snapshotNote(id);
 
   const title = patch.title ?? existing.title;
   const prepared =
@@ -511,23 +828,27 @@ export function updateNote(id: number, patch: NoteInput): Note | null {
   const done = patch.done ?? existing.done;
   const pinned = patch.pinned ?? existing.pinned;
   const dueAt = patch.dueAt !== undefined ? patch.dueAt : existing.dueAt;
+  const vault = patch.vault ?? existing.vault;
+  const fields = protectFields(title, prepared.body, prepared.bodyText, vault);
 
   db.query(
-    "UPDATE notes SET title = ?, title_fold = ?, body = ?, body_text = ?, body_fold = ?, done = ?, pinned = ?, due_at = ?, updated_at = ? WHERE id = ?",
+    "UPDATE notes SET title = ?, title_fold = ?, body = ?, body_text = ?, body_fold = ?, done = ?, pinned = ?, due_at = ?, vault = ?, updated_at = ? WHERE id = ?",
   ).run(
-    title,
-    foldVietnamese(title),
-    prepared.body,
-    prepared.bodyText,
-    foldVietnamese(prepared.bodyText),
+    fields.title,
+    fields.title_fold,
+    fields.body,
+    fields.body_text,
+    fields.body_fold,
     done ? 1 : 0,
     pinned ? 1 : 0,
     dueAt,
+    fields.vault,
     new Date().toISOString(),
     id,
   );
 
   if (patch.tags) setTags(id, patch.tags);
+  refreshWikiLinks(id, prepared.bodyText);
   return getNote(id);
 }
 
@@ -583,8 +904,82 @@ export function purgeExpired(days = TRASH_RETENTION_DAYS): number {
   return result.changes;
 }
 
-export function listAttachments(noteId: number): Attachment[] {
-  return db
+export function dailyNote(now = new Date()): Note {
+  const title = `Nhật ký ${String(now.getDate()).padStart(2, "0")}/${String(now.getMonth() + 1).padStart(2, "0")}/${now.getFullYear()}`;
+  const fold = foldVietnamese(title);
+  const existing = db
+    .query<{ id: number }>("SELECT id FROM notes WHERE title_fold = ? AND deleted_at IS NULL LIMIT 1")
+    .get(fold);
+  if (existing) return getNote(existing.id)!;
+
+  return createNote({
+    title,
+    body: "<p>Hôm nay:</p><p><br></p><p>Việc cần làm:</p>",
+    tags: ["nhật ký"],
+  });
+}
+
+export function reviewNotes(limit = 5): Note[] {
+  const cutoff = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  return mapNotes(
+    db
+      .query<RawNote>(
+        `SELECT ${BASE_COLUMNS}, NULL AS snippet
+         FROM notes n
+         WHERE n.deleted_at IS NULL AND n.archived_at IS NULL AND n.done = 0 AND n.updated_at < ?
+         ORDER BY COALESCE(n.due_at, n.updated_at) ASC
+         LIMIT ?`,
+      )
+      .all(cutoff, Math.max(1, Math.min(20, limit))),
+  );
+}
+
+export function touchNote(id: number): Note | null {
+  const note = getNote(id);
+  if (!note) return null;
+  db.query("UPDATE notes SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), id);
+  return getNote(id);
+}
+
+function taskPattern(): RegExp {
+  return /<li\b[^>]*\bdata-check="(true|false)"[^>]*>([\s\S]*?)<\/li>/gi;
+}
+
+export function listTasks(limit = 200): Task[] {
+  const rows = db
+    .query<{ id: number; title: string; body: string }>(
+      "SELECT id, title, body FROM notes WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 500",
+    )
+    .all();
+  const tasks: Task[] = [];
+  for (const row of rows) {
+    let index = 0;
+    for (const match of row.body.matchAll(taskPattern())) {
+      tasks.push({
+        noteId: row.id,
+        noteTitle: row.title,
+        index,
+        text: htmlToText(match[2] ?? ""),
+        done: match[1] === "true",
+      });
+      index += 1;
+      if (tasks.length >= limit) return tasks;
+    }
+  }
+  return tasks;
+}
+
+export function toggleTask(noteId: number, index: number, done: boolean): Note | null {
+  const note = getNote(noteId);
+  if (!note) return null;
+  const match = [...note.body.matchAll(taskPattern())][index];
+  if (!match || match.index === undefined) return null;
+  const replacement = match[0].replace(/data-check="(true|false)"/i, `data-check="${done ? "true" : "false"}"`);
+  const body = note.body.slice(0, match.index) + replacement + note.body.slice(match.index + match[0].length);
+  return updateNote(noteId, { body });
+}
+
+export function listAttachments(noteId: number): Attachment[] {  return db
     .query<RawAttachment>(
       "SELECT id, note_id, name, mime, size, created_at FROM attachments WHERE note_id = ? ORDER BY id ASC",
     )

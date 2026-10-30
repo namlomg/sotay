@@ -187,6 +187,15 @@ function renderOpenTag(name: string, attributes: Map<string, string>): string | 
     return `<font size="${size}">`;
   }
 
+  if (name === "ul" && (attributes.get("class") ?? "").split(/\s+/).includes("checklist")) {
+    return `<ul class="checklist">`;
+  }
+
+  if (name === "li") {
+    const check = attributes.get("data-check");
+    return check === "true" || check === "false" ? `<li data-check="${check}">` : `<li>`;
+  }
+
   return `<${name}>`;
 }
 

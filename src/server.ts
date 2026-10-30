@@ -1,10 +1,13 @@
-import { buildClient } from "./build-client.ts";
+﻿import { buildClient } from "./build-client.ts";
+import { startInboxWatcher } from "./inbox.ts";
+import { emitNoteDeleted, emitNoteSaved, loadPlugins, pluginInfo } from "./plugins.ts";
 import { mkdirSync, unlinkSync } from "node:fs";
 import * as store from "./db.ts";
 import { htmlToMarkdown, plainTextToHtml } from "./shared/html.ts";
 import { page } from "./views/layout.ts";
-import { isFilter, isSort } from "./shared/types.ts";
-import type { Note, NoteInput } from "./shared/types.ts";
+import { isDueFilter, isFilter, isSort } from "./shared/types.ts";
+import type { DueFilter, Filter, Note, NoteInput } from "./shared/types.ts";
+import { vaultReady } from "./vault.ts";
 
 const BASE_PORT = Number(Bun.env.PORT ?? 3123);
 const SCHEMA_VERSION = 4;
@@ -65,6 +68,10 @@ function sanitizeInput(raw: Record<string, unknown>): NoteInput {
   if (typeof raw["body"] === "string") input.body = raw["body"].slice(0, MAX_BODY_BYTES);
   if (typeof raw["done"] === "boolean") input.done = raw["done"];
   if (typeof raw["pinned"] === "boolean") input.pinned = raw["pinned"];
+  if (typeof raw["vault"] === "boolean") {
+    if (raw["vault"] && !vaultReady()) throw new HttpError(400, "Chưa đặt SOTAY_VAULT_KEY nên không bật được khoá");
+    input.vault = raw["vault"];
+  }
   if (Array.isArray(raw["tags"])) {
     input.tags = raw["tags"].filter((tag): tag is string => typeof tag === "string").slice(0, 8);
   }
@@ -417,20 +424,154 @@ function tagsWithActive(tag: string | null): ReturnType<typeof store.listTags> {
   return [{ name: tag, count: 0 }, ...tags];
 }
 
+function parseSearch(raw: string, defaultFilter: Filter) {
+  const tokens = raw.match(/(?:[^\s"]+|"[^"]*")+/g) ?? [];
+  const words: string[] = [];
+  let filter: Filter = defaultFilter;
+  let tag: string | null = null;
+  let due: DueFilter | null = null;
+  let pinned = false;
+
+  const clean = (value: string) => value.replace(/^"|"$/g, "").trim();
+
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+    if (lower.startsWith("tag:")) {
+      const value = clean(token.slice(4));
+      if (value) tag = value;
+      continue;
+    }
+    if (lower.startsWith("is:")) {
+      const value = lower.slice(3);
+      if (isFilter(value)) filter = value;
+      else if (value === "pinned") pinned = true;
+      continue;
+    }
+    if (lower.startsWith("due:")) {
+      const value = lower.slice(4);
+      if (isDueFilter(value)) due = value;
+      continue;
+    }
+    words.push(clean(token));
+  }
+
+  return { q: words.join(" "), filter, tag, due, pinned };
+}
+
+async function runLocal(command: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  try {
+    const proc = Bun.spawn({ cmd: command, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { code, stdout, stderr };
+  } catch (error) {
+    return {
+      code: 127,
+      stdout: "",
+      stderr: error instanceof Error ? error.message : "Không chạy được lệnh",
+    };
+  }
+}
+
+async function ocrResponse(id: number): Promise<Response> {
+  const attachment = store.getStoredAttachment(id);
+  if (!attachment) throw new HttpError(404, "Không tìm thấy tệp");
+  if (!attachment.mime.startsWith("image/") || attachment.mime === "image/svg+xml") {
+    throw new HttpError(400, "Chỉ OCR được ảnh");
+  }
+  const path = `${store.ATTACHMENTS_DIR}/${attachment.noteId}/${attachment.storedName}`;
+  let result = await runLocal(["tesseract", path, "stdout", "-l", "vie+eng"]);
+  if (result.code !== 0) result = await runLocal(["tesseract", path, "stdout", "-l", "eng"]);
+  if (result.code === 127) throw new HttpError(501, "Chưa cài Tesseract. Cài tesseract để OCR offline.");
+  if (result.code !== 0) throw new HttpError(500, "OCR thất bại");
+  return json({ text: result.stdout.trim().slice(0, 20_000) });
+}
+
+async function transcribeResponse(id: number): Promise<Response> {
+  const attachment = store.getStoredAttachment(id);
+  if (!attachment) throw new HttpError(404, "Không tìm thấy tệp");
+  if (!attachment.mime.startsWith("audio/")) throw new HttpError(400, "Chỉ chép lời được tệp âm thanh");
+  const path = `${store.ATTACHMENTS_DIR}/${attachment.noteId}/${attachment.storedName}`;
+  const work = `data/tmp/${crypto.randomUUID()}`;
+  mkdirSync(work, { recursive: true });
+  const result = await runLocal([
+    "whisper",
+    path,
+    "--model",
+    "base",
+    "--output_format",
+    "txt",
+    "--output_dir",
+    work,
+    "--fp16",
+    "False",
+  ]);
+  if (result.code === 127) throw new HttpError(501, "Chưa cài Whisper. Cài openai-whisper để chép lời offline.");
+  if (result.code !== 0) throw new HttpError(500, "Chép lời thất bại");
+
+  const stem = attachment.name.replace(/\.[^.]+$/, "");
+  const output = Bun.file(`${work}/${stem}.txt`);
+  const text = (await output.exists()) ? (await output.text()).trim() : "";
+  return json({ text: text.slice(0, 20_000) });
+}
+
+async function shareResponse(req: Request): Promise<Response> {
+  let form: FormData;
+  try {
+    form = await req.formData();
+  } catch {
+    throw new HttpError(400, "Dữ liệu chia sẻ không hợp lệ");
+  }
+
+  const text = String(form.get("text") ?? "").trim().slice(0, 20_000);
+  const url = String(form.get("url") ?? "").trim().slice(0, 2_000);
+  const rawTitle = String(form.get("title") ?? "").trim().slice(0, 120);
+  const files = [...form.getAll("files"), ...form.getAll("file")].filter((item): item is File => item instanceof File);
+  const title = rawTitle || text.split(/\r?\n/)[0]?.slice(0, 120) || files[0]?.name.slice(0, 120) || "Chia sẻ";
+  const body = [text, url].filter(Boolean).map((line) => `<p>${line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</p>`).join("");
+  const note = store.createNote({ title, body, tags: ["chia sẻ"] });
+  await emitNoteSaved(note);
+
+  for (const file of files.slice(0, 10)) {
+    if (file.size <= 0 || file.size > MAX_ATTACHMENT_BYTES) continue;
+    const name = cleanFileName(file.name || "tep");
+    const storedName = `${crypto.randomUUID()}${extensionOf(name)}`;
+    const directory = `${store.ATTACHMENTS_DIR}/${note.id}`;
+    mkdirSync(directory, { recursive: true });
+    const target = `${directory}/${storedName}`;
+    try {
+      await Bun.write(target, file);
+      store.addAttachment({ noteId: note.id, name, mime: mimeFor(file, name), size: file.size, storedName });
+    } catch {
+      try {
+        unlinkSync(target);
+      } catch {
+        // Bỏ qua tệp lỗi, vẫn giữ ghi chú.
+      }
+    }
+  }
+
+  return new Response(null, { status: 303, headers: { location: "/" } });
+}
+
 function listResponse(url: URL): Response {
   const filterParam = url.searchParams.get("filter");
   const filter = isFilter(filterParam) ? filterParam : "all";
   const sortParam = url.searchParams.get("sort");
   const sort = isSort(sortParam) ? sortParam : "pinned";
-  const q = (url.searchParams.get("q") ?? "").slice(0, 200);
-  const tag = url.searchParams.get("tag") || null;
+  const rawQuery = (url.searchParams.get("q") ?? "").slice(0, 200);
+  const search = parseSearch(rawQuery, filter);
+  const tag = search.tag ?? (url.searchParams.get("tag") || null);
 
   return json({
-    notes: store.listNotes({ filter, q, tag, sort }),
+    notes: store.listNotes({ q: search.q, filter: search.filter, tag, sort, pinned: search.pinned, due: search.due }),
     tags: tagsWithActive(tag),
     stats: store.stats(),
-    filter,
-    q,
+    filter: search.filter,
+    q: search.q,
     tag,
     sort,
   });
@@ -447,14 +588,15 @@ async function route(req: Request): Promise<Response> {
     const sortParam = url.searchParams.get("sort");
     const sort = isSort(sortParam) ? sortParam : "pinned";
     const q = (url.searchParams.get("q") ?? "").slice(0, 200);
-    const tag = url.searchParams.get("tag") || null;
+    const search = parseSearch(q, filter);
+    const tag = search.tag ?? (url.searchParams.get("tag") || null);
     return html(
       page({
-        notes: store.listNotes({ filter, q, tag, sort }),
+        notes: store.listNotes({ filter: search.filter, q: search.q, tag, sort, pinned: search.pinned, due: search.due }),
         tags: tagsWithActive(tag),
         stats: store.stats(),
-        filter,
-        q,
+        filter: search.filter,
+        q: search.q,
         tag,
         sort,
       }),
@@ -463,6 +605,10 @@ async function route(req: Request): Promise<Response> {
 
   if (method === "GET" && path === "/styles.css") return serveFile("public/styles.css", "text/css");
   if (method === "GET" && path === "/app.js") return serveFile("public/app.js", "text/javascript");
+  if (method === "GET" && path === "/manifest.webmanifest") return serveFile("public/manifest.webmanifest", "application/manifest+json");
+  if (method === "GET" && path === "/icon.svg") return serveFile("public/icon.svg", "image/svg+xml");
+  if (method === "GET" && path === "/sw.js") return serveFile("public/sw.js", "text/javascript");
+  if (method === "POST" && path === "/share") return shareResponse(req);
 
   if (method === "GET" && path === "/api/export") {
     const format = (url.searchParams.get("format") ?? "json").toLowerCase();
@@ -473,9 +619,19 @@ async function route(req: Request): Promise<Response> {
 
   if (method === "POST" && path === "/api/import") return importResponse(req);
 
+  if (method === "GET" && path === "/api/plugins") return json(pluginInfo());
+
+  if (method === "GET" && path === "/api/vault") return json({ ready: vaultReady() });
+
   const attachListMatch = /^\/api\/notes\/(\d+)\/attachments$/.exec(path);
   if (attachListMatch && method === "POST") {
     return uploadAttachment(req, parseId(attachListMatch[1]));
+  }
+
+  const mediaMatch = /^\/api\/attachments\/(\d+)\/(ocr|transcribe)$/.exec(path);
+  if (mediaMatch && method === "POST") {
+    const id = parseId(mediaMatch[1]);
+    return mediaMatch[2] === "ocr" ? ocrResponse(id) : transcribeResponse(id);
   }
 
   const attachmentMatch = /^\/api\/attachments\/(\d+)$/.exec(path);
@@ -497,7 +653,62 @@ async function route(req: Request): Promise<Response> {
 
   if (path === "/api/notes" && method === "POST") {
     const input = sanitizeInput(await readJson(req));
-    return json({ note: store.createNote(input) }, 201);
+    const note = store.createNote(input);
+    await emitNoteSaved(note);
+    return json({ note }, 201);
+  }
+
+  if (method === "POST" && path === "/api/daily") {
+    const note = store.dailyNote();
+    await emitNoteSaved(note);
+    return json({ note });
+  }
+
+  if (method === "GET" && path === "/api/tasks") {
+    return json({ tasks: store.listTasks() });
+  }
+
+  const taskMatch = /^\/api\/notes\/(\d+)\/tasks\/(\d+)$/.exec(path);
+  if (taskMatch && method === "POST") {
+    const input = await readJson(req);
+    const note = store.toggleTask(parseId(taskMatch[1]), parseId(taskMatch[2]), input.done === true);
+    if (!note) throw new HttpError(404, "Không tìm thấy việc");
+    await emitNoteSaved(note);
+    return json({ note });
+  }
+
+  if (method === "GET" && path === "/api/review") {
+    return json({ notes: store.reviewNotes() });
+  }
+
+  const reviewMatch = /^\/api\/notes\/(\d+)\/review$/.exec(path);
+  if (reviewMatch && method === "POST") {
+    const note = store.touchNote(parseId(reviewMatch[1]));
+    if (!note) throw new HttpError(404, "Không tìm thấy ghi chú");
+    await emitNoteSaved(note);
+    return json({ note });
+  }
+
+  const linksMatch = /^\/api\/notes\/(\d+)\/links$/.exec(path);
+  if (linksMatch && method === "GET") {
+    const id = parseId(linksMatch[1]);
+    if (!store.getNote(id)) throw new HttpError(404, "Không tìm thấy ghi chú");
+    return json(store.noteLinks(id));
+  }
+
+  const versionMatch = /^\/api\/notes\/(\d+)\/versions$/.exec(path);
+  if (versionMatch && method === "GET") {
+    const id = parseId(versionMatch[1]);
+    if (!store.getNote(id)) throw new HttpError(404, "Không tìm thấy ghi chú");
+    return json({ versions: store.listVersions(id) });
+  }
+
+  const restoreVersionMatch = /^\/api\/notes\/(\d+)\/versions\/(\d+)\/restore$/.exec(path);
+  if (restoreVersionMatch && method === "POST") {
+    const note = store.restoreVersion(parseId(restoreVersionMatch[1]), parseId(restoreVersionMatch[2]));
+    if (!note) throw new HttpError(404, "Không tìm thấy phiên bản");
+    await emitNoteSaved(note);
+    return json({ note });
   }
 
   const actionMatch = /^\/api\/notes\/(\d+)\/(restore|purge|archive|unarchive)$/.exec(path);
@@ -507,6 +718,7 @@ async function route(req: Request): Promise<Response> {
     if (actionMatch[2] === "restore" && method === "POST") {
       const note = store.restoreNote(id);
       if (!note) throw new HttpError(404, "Không tìm thấy ghi chú trong thùng rác");
+      await emitNoteSaved(note);
       return json({ note });
     }
 
@@ -524,6 +736,7 @@ async function route(req: Request): Promise<Response> {
 
     if (actionMatch[2] === "purge" && method === "DELETE") {
       if (!store.purgeNote(id)) throw new HttpError(404, "Không tìm thấy ghi chú trong thùng rác");
+      await emitNoteDeleted(id);
       return json({ ok: true });
     }
 
@@ -534,10 +747,17 @@ async function route(req: Request): Promise<Response> {
   if (idMatch) {
     const id = parseId(idMatch[1]);
 
+    if (method === "GET") {
+      const note = store.getNote(id);
+      if (!note) throw new HttpError(404, "Không tìm thấy ghi chú");
+      return json({ note });
+    }
+
     if (method === "PATCH") {
       const input = sanitizeInput(await readJson(req));
       const note = store.updateNote(id, input);
       if (!note) throw new HttpError(404, "Không tìm thấy ghi chú");
+      await emitNoteSaved(note);
       return json({ note });
     }
 
@@ -553,7 +773,9 @@ async function route(req: Request): Promise<Response> {
   throw new HttpError(404, "Không tìm thấy");
 }
 
-export function start(initialPort = BASE_PORT) {
+export async function start(initialPort = BASE_PORT) {
+  await loadPlugins();
+  startInboxWatcher();
   let port = initialPort;
 
   for (let attempt = 0; attempt < 10; attempt++) {
@@ -562,6 +784,7 @@ export function start(initialPort = BASE_PORT) {
         port,
         hostname: "127.0.0.1",
         maxRequestBodySize: 110 * 1024 * 1024,
+        idleTimeout: 255,
         fetch: handleRequest,
       });
       console.log(`GHI CHÚ sẵn sàng -> http://localhost:${server.port}`);
