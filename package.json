@@ -1,0 +1,15 @@
+{
+  "name": "retro-notes",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun scripts/dev.ts",
+    "dev:server": "bun --watch src/server.ts",
+    "start": "bun src/server.ts",
+    "build": "bun src/build-client.ts",
+    "seed": "bun scripts/seed.ts",
+    "demo": "bun scripts/demo.ts",
+    "test": "bun test"
+  }
+}
